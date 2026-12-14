@@ -53,4 +53,4 @@ Buat satu project Railway berisi dua service dari repo yang sama.
    - Railway membaca `frontend/railway.json`: build `npm ci && npm run build`, start `npm run start`.
    - Buat domain publik.
 
-Catatan: hasil tombol "Perbarui data" disimpan di `backend/data/`. Penyimpanan Railway tidak permanen, jadi data itu hilang setiap redeploy kecuali service backend diberi Volume yang di-mount ke `/app/data`. Backend juga menyinkronkan ulang otomatis setiap kali menyala.
+Catatan: data harga dan prediksi disimpan di PostgreSQL (variabel `DATABASE_URL`) dalam tiga tabel: `actual_prices`, `forecast_daily`, dan `ews_summary`. Saat pertama kali menyala, `actual_prices` diisi dari `recent_history_60d.parquet`. Data Bapanas baru hanya ditarik oleh job APScheduler setiap hari pukul 21.00 WIB, atau secara manual lewat `POST /api/jobs/run-daily` dengan header `X-API-Key`.

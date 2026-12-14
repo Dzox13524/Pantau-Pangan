@@ -22,9 +22,6 @@ export default function App() {
   const [ewsData, setEwsData] = useState(null);
   const [error, setError] = useState(null);
   const [loadingSeries, setLoadingSeries] = useState(false);
-  const [syncing, setSyncing] = useState(false);
-  const [syncMessage, setSyncMessage] = useState('');
-  const [syncVersion, setSyncVersion] = useState(0);
 
   const [selectedLevel, setSelectedLevel] = useState('Konsumen');
   const [selectedCommodity, setSelectedCommodity] = useState('Cabai Rawit Merah');
@@ -232,31 +229,6 @@ export default function App() {
     provinceCommodities,
   ]);
 
-  const handleLiveSync = async () => {
-    if (syncing) return;
-    setSyncing(true);
-    setSyncMessage('Menarik data terbaru dari API Bapanas...');
-    try {
-      const res = await fetch(apiUrl('/api/sync-latest'), { method: 'POST' });
-      const payload = await res.json();
-      setSyncMessage(payload.message || 'Sinkronisasi selesai.');
-
-      // Refresh meta and clear client caches so charts, map, EWS & forecast reload fresh data
-      const metaRes = await fetch(apiUrl('/api/meta')).then((r) => r.json());
-      seriesCacheRef.current.clear();
-      ewsCacheRef.current.clear();
-      setMeta(metaRes);
-      if (metaRes.dates?.length > 0) {
-        setSelectedDate(metaRes.dates[metaRes.dates.length - 1]);
-      }
-      setSyncVersion((v) => v + 1);
-    } catch (err) {
-      setSyncMessage(`Gagal sinkronisasi: ${err.message}`);
-    } finally {
-      setSyncing(false);
-    }
-  };
-
   if (error) {
     return (
       <div className="band-nila min-h-screen flex items-center justify-center px-6">
@@ -318,9 +290,6 @@ export default function App() {
         rangeId={rangeId}
         onSelectRange={setRangeId}
         latestDate={meta.dates[meta.dates.length - 1]}
-        syncing={syncing}
-        syncMessage={syncMessage}
-        onSyncLatest={handleLiveSync}
       />
       <KpiStrip
         snapshot={snapshot}
@@ -334,21 +303,12 @@ export default function App() {
       </div>
 
       <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 pb-8 -mt-16 space-y-6 relative z-10">
-        {(syncMessage || loadingSeries) && (
+        {loadingSeries && (
           <div
             role="status"
-            className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm bg-white ring-1 ring-[#DDE1EA] rounded-xl text-[#374151]"
+            className="flex items-center gap-3 px-4 py-2.5 text-sm bg-white ring-1 ring-[#DDE1EA] rounded-xl text-[#374151]"
           >
-            <span>{loadingSeries ? `Memuat data ${selectedCommodity}…` : syncMessage}</span>
-            {syncMessage && !loadingSeries && (
-              <button
-                type="button"
-                onClick={() => setSyncMessage('')}
-                className="text-xs font-medium text-[#232C6B] hover:underline cursor-pointer"
-              >
-                Tutup
-              </button>
-            )}
+            <span>Memuat data {selectedCommodity}…</span>
           </div>
         )}
 
@@ -385,7 +345,6 @@ export default function App() {
         </section>
 
         <PricePredictionPanel
-          key={`pred-${syncVersion}`}
           selectedLevel={selectedLevel}
           selectedCommodity={selectedCommodity}
           selectedProvince={selectedProvince}
@@ -406,7 +365,7 @@ export default function App() {
 
       <footer className="border-t border-[#DDE1EA]">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[#5B6280]">
-          <span>Pantau Pangan Indonesia, bersumber dari Panel Harga Bapanas</span>
+          <span>Pantau Pangan Indonesia, bersumber dari Panel Harga Bapanas. Diperbarui otomatis setiap hari pukul 21.00 WIB.</span>
           <span className="tabular-nums">
             {formatTanggalId(meta.dates[0])} sampai {formatTanggalId(meta.dates[meta.dates.length - 1])}, {meta.totalRows?.toLocaleString('id-ID')} catatan harga
           </span>

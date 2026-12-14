@@ -59,6 +59,8 @@ from src.config import (
     COL_LEVEL,
     COL_PROVINSI,
     COL_SATUAN,
+    MAX_HORIZON_DAYS,
+    METADATA_DIR,
     MODEL_REGISTRY_PATH,
 )
 import src.forecaster as _bapanas_forecaster
@@ -80,9 +82,45 @@ from live_sync import (
 _BASE_LOAD_HISTORY_TABLE = _bapanas_forecaster._load_history_table
 
 
+def _load_history_from_db() -> Optional[pd.DataFrame]:
+    """Recent real prices from `actual_prices` (seeded from recent_history_60d + daily fetches)."""
+    try:
+        with SessionLocal() as db:
+            rows = db.execute(
+                select(
+                    ActualPrice.tanggal,
+                    ActualPrice.level_harga,
+                    ActualPrice.komoditas_id,
+                    ActualPrice.komoditas,
+                    ActualPrice.satuan,
+                    ActualPrice.provinsi,
+                    ActualPrice.harga,
+                )
+            ).all()
+    except Exception:  # table not created yet during the very first startup
+        return None
+    if not rows:
+        return None
+    df = pd.DataFrame(
+        rows,
+        columns=[COL_DATE, COL_LEVEL, COL_KOMODITAS_ID, COL_KOMODITAS, COL_SATUAN, COL_PROVINSI, COL_HARGA],
+    )
+    df[COL_DATE] = pd.to_datetime(df[COL_DATE])
+    df[COL_KOMODITAS_ID] = df[COL_KOMODITAS_ID].astype("int64")
+    df[COL_HARGA] = df[COL_HARGA].astype("float64")
+    return df.sort_values([COL_DATE, COL_KOMODITAS_ID, COL_PROVINSI]).reset_index(drop=True)
+
+
 @lru_cache(maxsize=1)
 def _load_history_table() -> pd.DataFrame:
-    """Load base 60-day history merged with live-synced Bapanas API prices."""
+    """History used for model features: `actual_prices` in the database, like app.py.
+
+    Falls back to recent_history_60d.parquet merged with the live cache only while
+    the database is still empty.
+    """
+    db_df = _load_history_from_db()
+    if db_df is not None:
+        return db_df
     base_df = _BASE_LOAD_HISTORY_TABLE().copy()
     live_df = load_live_cache_df()
     if live_df.empty:
@@ -278,6 +316,40 @@ def _persist_actual_prices() -> int:
         db.execute(delete(ActualPrice).where(ActualPrice.tanggal < cutoff))
         db.commit()
         return len(records)
+
+
+def _seed_actual_prices_if_empty() -> int:
+    """Fill `actual_prices` from recent_history_60d.parquet when the database is still empty (as app.py)."""
+    with SessionLocal() as db:
+        if (db.scalar(select(func.count(ActualPrice.id))) or 0) > 0:
+            return 0
+        seed_path = METADATA_DIR / "recent_history_60d.parquet"
+        if not seed_path.exists():
+            log.warning("File seed %s tidak ditemukan; actual_prices dimulai kosong.", seed_path)
+            return 0
+        df = pd.read_parquet(seed_path)
+        df = df.dropna(subset=["harga"])
+        df = df[df["harga"] > 0].copy()
+        df["tanggal"] = pd.to_datetime(df["tanggal"]).dt.date
+        now_dt = datetime.now(APP_TZ).replace(tzinfo=None)
+        records = [
+            {
+                "tanggal": r.tanggal,
+                "provinsi": str(r.provinsi),
+                "level_harga": str(r.level_harga),
+                "komoditas_id": int(r.komoditas_id),
+                "komoditas": str(r.komoditas),
+                "satuan": str(r.satuan),
+                "harga": float(r.harga),
+                "updated_at": now_dt,
+            }
+            for r in df.itertuples(index=False)
+        ]
+        for i in range(0, len(records), 5000):
+            db.bulk_insert_mappings(ActualPrice, records[i : i + 5000])
+        db.commit()
+    log.info("Seed awal selesai: %d baris dimasukkan ke actual_prices.", len(records))
+    return len(records)
 
 
 def _restore_live_cache_from_db() -> int:
@@ -545,6 +617,7 @@ def _sync_bapanas() -> Dict[str, Any]:
         result["actual_rows_saved"] = _persist_actual_prices()
     except Exception:
         log.exception("Gagal menyimpan harga aktual ke database")
+    _clear_all_caches()
     return result
 
 
@@ -568,17 +641,20 @@ def run_daily_pipeline(skip_fetch: bool = False) -> Dict[str, Any]:
 
 
 def _startup_job() -> None:
+    """On startup only prepare what is stored; new Bapanas prices come from the 21:00 job."""
+    try:
+        _seed_actual_prices_if_empty()
+    except Exception:
+        log.exception("Seed awal actual_prices gagal")
     try:
         _restore_live_cache_from_db()
+        # Keep both stores in step (no-op when the cache was just rebuilt from the database)
+        _persist_actual_prices()
     except Exception:
-        log.exception("Gagal memulihkan cache harga dari database")
-    fetched = 0
-    try:
-        fetched = int(_sync_bapanas().get("fetched_rows", 0) or 0)
-    except Exception:
-        log.exception("Sinkronisasi awal gagal")
-    # Reuse today's stored run unless the sync just brought in new prices
-    if fetched == 0 and _load_snapshot_from_db() and _snapshot_date_ok(_PRECOMPUTED.get("date")):
+        log.exception("Gagal menyelaraskan cache harga dengan database")
+    _clear_all_caches()
+    # Serve the last stored run; compute from stored prices only if there is none
+    if _load_snapshot_from_db() and _snapshot_date_ok(_PRECOMPUTED.get("date")):
         _PRECOMPUTE_STATE.update(
             status="ready",
             finished_at=_PRECOMPUTED.get("generated_at"),
@@ -673,6 +749,84 @@ class RunDailyRequest(BaseModel):
 def trigger_daily_job(body: RunDailyRequest = RunDailyRequest()) -> Dict[str, Any]:
     """Run the daily job by hand (or from Railway Cron / GitHub Actions)."""
     return run_daily_pipeline(skip_fetch=body.skip_fetch)
+
+
+@app.get("/api/series")
+def get_valid_series(
+    provinsi: Optional[str] = Query(default=None),
+    level_harga: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    """Active series that passed the audit (valid_series_catalog.json)."""
+    items = _load_catalog().get("valid_series", [])
+    if provinsi:
+        p_low = provinsi.strip().lower()
+        items = [x for x in items if x["provinsi"].lower() == p_low]
+    if level_harga:
+        l_low = level_harga.strip().lower()
+        items = [x for x in items if x["level_harga"].lower() == l_low]
+    return {"count": len(items), "items": items}
+
+
+class CustomPredictRequest(BaseModel):
+    provinsi: str = Field(..., examples=["Jawa Timur"])
+    level_harga: str = Field(..., examples=["Konsumen"])
+    komoditas: str = Field(..., examples=["Cabai Rawit Merah"])
+    horizon_days: int = Field(default=7, ge=1, le=MAX_HORIZON_DAYS)
+    model_choice: Literal["best", "LightGBM", "XGBoost"] = "LightGBM"
+
+
+@app.post("/api/predict/custom")
+def predict_custom(req: CustomPredictRequest) -> Dict[str, Any]:
+    """On-demand forecast for 1-30 days from the latest actual prices, without saving it."""
+    _refresh_if_bapanas_updated()
+    matches = [
+        x
+        for x in _load_catalog().get("valid_series", [])
+        if x["provinsi"].lower() == req.provinsi.strip().lower()
+        and x["level_harga"].lower() == req.level_harga.strip().lower()
+        and x["komoditas"].lower() == req.komoditas.strip().lower()
+    ]
+    if not matches:
+        raise HTTPException(status_code=404, detail="Kombinasi seri tidak tersedia pada katalog aktif.")
+    try:
+        res = predict_price(
+            provinsi=req.provinsi,
+            level_harga=req.level_harga,
+            komoditas=req.komoditas,
+            horizon_days=req.horizon_days,
+            model_choice=req.model_choice,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    daily_preds = [
+        {
+            "target_date": str(r["tanggal"]),
+            "horizon_hari": int(r["horizon_hari"]),
+            "prediksi_harga": float(r["prediksi_harga"]),
+            "perubahan_vs_baseline_rp": float(r["perubahan_vs_baseline_rp"]),
+            "perubahan_vs_baseline_pct": float(r["perubahan_vs_baseline_pct"]),
+        }
+        for r in res["forecast_df"].to_dict(orient="records")
+    ]
+    return {
+        "provinsi": res["provinsi"],
+        "level_harga": res["level_harga"],
+        "komoditas_id": int(res["komoditas_id"]),
+        "komoditas": res["komoditas"],
+        "satuan": res["satuan"],
+        "model_used": res["model_used"],
+        "last_actual_date": res["last_actual_date"],
+        "last_actual_price": res["last_actual_price"],
+        "baseline_30d": res["baseline_30d"],
+        "avg_pred_price": res["avg_pred_price"],
+        "max_pred_price": res["max_pred_price"],
+        "peak_date": res["peak_date"],
+        "diff_rp": res["diff_rp"],
+        "diff_pct": res["diff_pct"],
+        "status": res["status"],
+        "rekomendasi": res["rekomendasi"],
+        "daily_preds": daily_preds,
+    }
 
 
 @app.get("/api/ews")
@@ -815,20 +969,6 @@ def api_sync_status() -> Dict[str, Any]:
     st["effective_max_date"] = str(df["tanggal_str"].max()) if not df.empty else st.get("effective_max_date")
     st["precompute"] = api_precompute_status()
     return st
-
-
-@app.post("/api/sync-latest")
-def api_sync_latest() -> Dict[str, Any]:
-    """Trigger on-demand live sync from Bapanas Panel Harga API up to today."""
-    result = _sync_bapanas()
-    _clear_all_caches()
-    _refresh_if_bapanas_updated()
-    if int(result.get("fetched_rows", 0) or 0) > 0:
-        # New or revised prices: rebuild today's forecasts in the background
-        threading.Thread(target=_run_precompute, daemon=True).start()
-    elif _snapshot_date_ok(_PRECOMPUTED.get("date")):
-        _PRECOMPUTED["data_sig"] = _data_signature()
-    return result
 
 
 @app.get("/api/meta")

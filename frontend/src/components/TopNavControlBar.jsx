@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronDown, RefreshCw, Search, X } from 'lucide-react';
+import { ChevronDown, Search, X } from 'lucide-react';
 import Logo from './Logo';
 import { RANGE_OPTIONS } from '../utils/dataEngine';
 
@@ -41,9 +41,6 @@ export default function TopNavControlBar({
   rangeId,
   onSelectRange,
   latestDate,
-  syncing,
-  syncMessage,
-  onSyncLatest,
 }) {
   const [commOpen, setCommOpen] = useState(false);
   const [commQuery, setCommQuery] = useState('');
@@ -166,18 +163,6 @@ export default function TopNavControlBar({
             onChange={onSelectRange}
           />
 
-          {onSyncLatest && (
-            <button
-              type="button"
-              onClick={onSyncLatest}
-              disabled={syncing}
-              title={syncMessage || 'Tarik data harga terbaru dari Panel Harga Bapanas'}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#232C6B] bg-[#D9961A] hover:bg-[#E6A93A] rounded-lg transition-colors cursor-pointer disabled:opacity-60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              <span>{syncing ? 'Memperbarui' : 'Perbarui data'}</span>
-            </button>
-          )}
         </div>
       </div>
     </header>
