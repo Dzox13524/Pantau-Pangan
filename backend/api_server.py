@@ -2,21 +2,46 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import lru_cache
+import json
+import logging
+import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, select
 
-import os
+log = logging.getLogger("pantau_pangan")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+# Bapanas publishes in WIB; "today" and the daily job follow Jakarta time, not the server's UTC clock
+APP_TZ = ZoneInfo(os.getenv("APP_TIMEZONE", "Asia/Jakarta"))
+# Same variable names and defaults as Prediksi_Harga_Bapanas/app.py
+DAILY_CRON_HOUR = int(os.getenv("DAILY_CRON_HOUR", "21"))
+DAILY_CRON_MINUTE = int(os.getenv("DAILY_CRON_MINUTE", "0"))
+ENABLE_SCHEDULER = os.getenv("ENABLE_SCHEDULER", "true").lower() == "true"
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
+RETENTION_DAYS = int(os.getenv("ACTUAL_RETENTION_DAYS", "65"))
+# The dashboard shows at most 7 days ahead
+PRECOMPUTE_HORIZON = max(1, min(7, int(os.getenv("DAILY_FORECAST_HORIZON", "7"))))
+
+
+def _today() -> date:
+    return datetime.now(APP_TZ).date()
+
 
 WEBSITE_ROOT = Path(__file__).resolve().parent
 # Model code, artifacts and cleaned dataset are bundled in ./bapanas (override with BAPANAS_ROOT)
@@ -44,6 +69,7 @@ from src.forecaster import (
     _load_registry,
     predict_price,
 )
+from db import ActualPrice, EwsSummary, ForecastDaily, SessionLocal, database_kind, init_db
 from live_sync import (
     LIVE_CACHE_PARQUET,
     get_live_sync_status,
@@ -162,18 +188,622 @@ def _get_base_max_date() -> date:
     return pd.to_datetime(base_dates).max().date()
 
 
-def _run_background_startup_sync() -> None:
+# ---------------------------------------------------------------------------
+# Daily job (same flow as Prediksi_Harga_Bapanas/app.py):
+#   APScheduler at DAILY_CRON_HOUR:DAILY_CRON_MINUTE WIB
+#   -> pull newest Bapanas prices -> save to `actual_prices`
+#   -> forecast H+1..H+7 for every valid series -> save to `forecast_daily` & `ews_summary`.
+# The dashboard endpoints answer from that precomputed snapshot (kept in memory,
+# rebuilt from the database) and only compute live while today's run is not ready.
+# ---------------------------------------------------------------------------
+
+_LEVEL_IDS = {"Produsen": 1, "Pedagang Grosir": 2, "Konsumen": 3}
+
+_precompute_lock = threading.Lock()
+_PRECOMPUTED: Dict[str, Any] = {}
+_PRECOMPUTE_STATE: Dict[str, Any] = {
+    "status": "idle",
+    "started_at": None,
+    "finished_at": None,
+    "duration_s": None,
+    "series_ok": 0,
+    "series_failed": 0,
+    "message": "Belum dijalankan.",
+}
+_scheduler: Optional[BackgroundScheduler] = None
+
+
+def _data_signature() -> List[float]:
+    paths = (MODEL_REGISTRY_PATH, CLEANED_PARQUET, LIVE_CACHE_PARQUET)
+    return [p.stat().st_mtime if p.exists() else 0.0 for p in paths]
+
+
+def _ews_key(level: str, commodity: str) -> str:
+    return f"{level}||{commodity}"
+
+
+def _predict_key(provinsi: str, level: str, commodity: str) -> str:
+    return f"{provinsi}||{level}||{commodity}"
+
+
+def _snapshot_date_ok(snapshot_date: Optional[str]) -> bool:
+    # The job runs once a day (21:00 WIB by default), so yesterday's run stays valid
+    # until tonight's run replaces it, exactly like ews_summary in app.py.
+    if not snapshot_date:
+        return False
+    return date.fromisoformat(snapshot_date) >= _today() - timedelta(days=1)
+
+
+def _precomputed_is_fresh() -> bool:
+    return (
+        bool(_PRECOMPUTED)
+        and _snapshot_date_ok(_PRECOMPUTED.get("date"))
+        and _PRECOMPUTED.get("data_sig") == _data_signature()
+    )
+
+
+# --- actual_prices ---------------------------------------------------------
+
+def _persist_actual_prices() -> int:
+    """Copy the live-synced Bapanas rows into `actual_prices` and trim rows past the retention window."""
+    live_df = load_live_cache_df()
+    cutoff = _today() - timedelta(days=RETENTION_DAYS)
+    with SessionLocal() as db:
+        if live_df.empty:
+            db.execute(delete(ActualPrice).where(ActualPrice.tanggal < cutoff))
+            db.commit()
+            return 0
+        live_df = live_df.copy()
+        live_df["tanggal"] = pd.to_datetime(live_df["tanggal"]).dt.date
+        live_df = live_df[live_df["tanggal"] >= cutoff]
+        now_dt = datetime.now(APP_TZ).replace(tzinfo=None)
+        records = [
+            {
+                "tanggal": r.tanggal,
+                "provinsi": str(r.provinsi),
+                "level_harga": str(r.level_harga),
+                "komoditas_id": int(r.komoditas_id),
+                "komoditas": str(r.komoditas),
+                "satuan": str(r.satuan),
+                "harga": float(r.harga),
+                "updated_at": now_dt,
+            }
+            for r in live_df.itertuples(index=False)
+        ]
+        dates = sorted({r["tanggal"] for r in records})
+        if dates:
+            db.execute(delete(ActualPrice).where(ActualPrice.tanggal.in_(dates)))
+        for i in range(0, len(records), 5000):
+            db.bulk_insert_mappings(ActualPrice, records[i : i + 5000])
+        db.execute(delete(ActualPrice).where(ActualPrice.tanggal < cutoff))
+        db.commit()
+        return len(records)
+
+
+def _restore_live_cache_from_db() -> int:
+    """After a redeploy the live parquet is gone; rebuild it from `actual_prices` (PostgreSQL survives)."""
+    if LIVE_CACHE_PARQUET.exists():
+        return 0
+    with SessionLocal() as db:
+        rows = db.execute(
+            select(
+                ActualPrice.tanggal,
+                ActualPrice.level_harga,
+                ActualPrice.komoditas_id,
+                ActualPrice.komoditas,
+                ActualPrice.satuan,
+                ActualPrice.provinsi,
+                ActualPrice.harga,
+            )
+        ).all()
+    if not rows:
+        return 0
+    df = pd.DataFrame(
+        rows, columns=["tanggal", "level_harga", "komoditas_id", "komoditas", "satuan", "provinsi", "harga"]
+    )
+    df["tanggal"] = pd.to_datetime(df["tanggal"])
+    df.insert(1, "level_harga_id", df["level_harga"].map(_LEVEL_IDS).fillna(0).astype("int64"))
+    df["komoditas_id"] = df["komoditas_id"].astype("int64")
+    df["harga"] = df["harga"].astype("float64")
+    LIVE_CACHE_PARQUET.parent.mkdir(parents=True, exist_ok=True)
+    df.sort_values(["tanggal", "level_harga", "komoditas_id", "provinsi"]).to_parquet(
+        LIVE_CACHE_PARQUET, index=False
+    )
+    log.info("Cache harga live dipulihkan dari database: %d baris", len(df))
+    return len(df)
+
+
+# --- forecast_daily & ews_summary -------------------------------------------
+
+def _save_forecasts_to_db(run_dt: date, outs: List[Dict[str, Any]]) -> None:
+    now_dt = datetime.now(APP_TZ).replace(tzinfo=None)
+    forecast_rows: List[Dict[str, Any]] = []
+    ews_rows: List[Dict[str, Any]] = []
+    for out in outs:
+        res = out["raw"]
+        base = {
+            "provinsi": res["provinsi"],
+            "level_harga": res["level_harga"],
+            "komoditas_id": int(res["komoditas_id"]),
+            "komoditas": res["komoditas"],
+            "satuan": res["satuan"],
+            "model_used": res["model_used"],
+        }
+        for rec in out["fcast_df"].to_dict(orient="records"):
+            forecast_rows.append(
+                {
+                    **base,
+                    "run_date": run_dt,
+                    "target_date": date.fromisoformat(str(rec["tanggal"])[:10]),
+                    "horizon_hari": int(rec["horizon_hari"]),
+                    "prediksi_harga": float(rec["prediksi_harga"]),
+                    "perubahan_vs_baseline_rp": float(rec["perubahan_vs_baseline_rp"]),
+                    "perubahan_vs_baseline_pct": float(rec["perubahan_vs_baseline_pct"]),
+                    "created_at": now_dt,
+                }
+            )
+        ews_rows.append(
+            {
+                **base,
+                "run_date": run_dt,
+                "last_actual_date": date.fromisoformat(str(res["last_actual_date"])[:10]),
+                "last_actual_price": float(res["last_actual_price"]),
+                "baseline_30d": out["baseline_30d"],
+                "avg_pred_price": out["avg_pred_price"],
+                "max_pred_price": out["max_pred_price"],
+                "peak_date": date.fromisoformat(out["peak_date"][:10]),
+                "diff_rp": out["diff_rp"],
+                "diff_pct": out["diff_pct"],
+                "status": out["status"],
+                "rekomendasi_json": json.dumps(out["rekomendasi"], ensure_ascii=False, default=str),
+                "updated_at": now_dt,
+            }
+        )
+
+    with SessionLocal() as db:
+        # Idempotent re-run for the same day; ews_summary only ever holds the latest run
+        db.execute(delete(ForecastDaily).where(ForecastDaily.run_date == run_dt))
+        db.execute(delete(EwsSummary))
+        for i in range(0, len(forecast_rows), 5000):
+            db.bulk_insert_mappings(ForecastDaily, forecast_rows[i : i + 5000])
+        db.bulk_insert_mappings(EwsSummary, ews_rows)
+        db.commit()
+
+
+def _load_snapshot_from_db() -> bool:
+    """Rebuild the in-memory dashboard snapshot from `ews_summary` + `forecast_daily`."""
+    global _PRECOMPUTED
+    with SessionLocal() as db:
+        ews_rows = db.scalars(select(EwsSummary)).all()
+        if not ews_rows:
+            return False
+        run_dt = max(r.run_date for r in ews_rows)
+        fc_rows = db.scalars(
+            select(ForecastDaily)
+            .where(ForecastDaily.run_date == run_dt)
+            .order_by(ForecastDaily.horizon_hari.asc())
+        ).all()
+        generated_at = max(r.updated_at for r in ews_rows if r.updated_at is not None)
+
+    forecasts: Dict[tuple, List[Dict[str, Any]]] = {}
+    for r in fc_rows:
+        forecasts.setdefault((r.provinsi, r.komoditas_id), []).append(
+            {
+                "tanggal": r.target_date.isoformat(),
+                "horizon_hari": r.horizon_hari,
+                "prediksi_harga": r.prediksi_harga,
+                "perubahan_vs_baseline_rp": r.perubahan_vs_baseline_rp,
+                "perubahan_vs_baseline_pct": r.perubahan_vs_baseline_pct,
+            }
+        )
+
+    df_hist = _load_history_table().dropna(subset=[COL_HARGA]).sort_values(COL_DATE)
+    histories = {
+        (str(prov), int(kid)): [
+            {"tanggal": pd.Timestamp(t).strftime("%Y-%m-%d"), "harga": round(float(h), 2)}
+            for t, h in zip(grp[COL_DATE].tail(30), grp[COL_HARGA].tail(30))
+        ]
+        for (prov, kid), grp in df_hist.groupby([COL_PROVINSI, COL_KOMODITAS_ID], sort=False)
+    }
+    levels_meta = _load_registry().get("levels", {})
+    run_iso = run_dt.isoformat()
+
+    grouped_items: Dict[tuple, List[Dict[str, Any]]] = {}
+    predict: Dict[str, Any] = {}
+    for r in sorted(ews_rows, key=lambda x: x.provinsi):
+        item = {
+            "provinsi": r.provinsi,
+            "last_actual_date": r.last_actual_date.isoformat(),
+            "last_actual_price": r.last_actual_price,
+            "baseline_30d": r.baseline_30d,
+            "avg_pred_price": r.avg_pred_price,
+            "max_pred_price": r.max_pred_price,
+            "peak_date": r.peak_date.isoformat(),
+            "diff_rp": r.diff_rp,
+            "diff_pct": r.diff_pct,
+            "status": r.status,
+            "model_used": r.model_used,
+        }
+        grouped_items.setdefault((r.level_harga, r.komoditas), []).append(item)
+
+        lvl_meta = levels_meta.get(r.level_harga, {})
+        forecast = forecasts.get((r.provinsi, r.komoditas_id), [])
+        predict[_predict_key(r.provinsi, r.level_harga, r.komoditas)] = {
+            "provinsi": r.provinsi,
+            "level_harga": r.level_harga,
+            "komoditas_id": r.komoditas_id,
+            "komoditas": r.komoditas,
+            "satuan": r.satuan,
+            "model_used": r.model_used,
+            "model_test_mape_pct": (
+                lvl_meta.get("lgbm_test_mape_pct")
+                if r.model_used == "LightGBM"
+                else lvl_meta.get("xgb_test_mape_pct")
+            ),
+            "reference_today": run_iso,
+            "last_actual_date": r.last_actual_date.isoformat(),
+            "last_actual_price": r.last_actual_price,
+            "horizon_days": len(forecast),
+            "baseline_30d": r.baseline_30d,
+            "avg_pred_price": r.avg_pred_price,
+            "max_pred_price": r.max_pred_price,
+            "peak_date": r.peak_date.isoformat(),
+            "diff_rp": r.diff_rp,
+            "diff_pct": r.diff_pct,
+            "status": r.status,
+            "rekomendasi": json.loads(r.rekomendasi_json),
+            "history": histories.get((r.provinsi, int(r.komoditas_id)), []),
+            "forecast": forecast,
+        }
+
+    ews = {
+        _ews_key(level, commodity): _summarize_ews(level, commodity, PRECOMPUTE_HORIZON, run_iso, items)
+        for (level, commodity), items in grouped_items.items()
+    }
+    _PRECOMPUTED = {
+        "date": run_iso,
+        "generated_at": generated_at.isoformat(timespec="seconds") if generated_at else None,
+        "data_sig": _data_signature(),
+        "ews": ews,
+        "predict": predict,
+    }
+    return True
+
+
+def _run_precompute() -> Dict[str, Any]:
+    """Forecast every valid (provinsi, level, komoditas) once, store it, and refresh the snapshot."""
+    if not _precompute_lock.acquire(blocking=False):
+        return {"status": "busy", "message": "Pipeline harian sedang berjalan."}
+
+    started = time.time()
+    run_dt = _today()
+    _PRECOMPUTE_STATE.update(
+        status="running",
+        started_at=datetime.now(APP_TZ).isoformat(timespec="seconds"),
+        finished_at=None,
+        duration_s=None,
+        message=f"Menghitung prediksi harian untuk {run_dt.isoformat()}.",
+    )
     try:
-        base_max = _get_base_max_date()
-        sync_latest_bapanas(base_max_date=base_max)
         _refresh_if_bapanas_updated()
+        outs: List[Dict[str, Any]] = []
+        failed = 0
+        series = sorted(
+            {
+                (item["provinsi"], item["level_harga"], item["komoditas"])
+                for item in _load_catalog().get("valid_series", [])
+            }
+        )
+        for prov, level, commodity in series:
+            try:
+                outs.append(
+                    _run_today_anchored_forecast(
+                        provinsi=prov,
+                        level_harga=level,
+                        komoditas=commodity,
+                        horizon_days=PRECOMPUTE_HORIZON,
+                        model_choice="best",
+                    )
+                )
+            except Exception as exc:  # one broken series must not stop the daily run
+                failed += 1
+                log.warning("Prediksi dilewati untuk %s / %s / %s: %s", prov, level, commodity, exc)
+
+        _save_forecasts_to_db(run_dt, outs)
+        _load_snapshot_from_db()
+
+        duration = round(time.time() - started, 1)
+        _PRECOMPUTE_STATE.update(
+            status="ready",
+            finished_at=datetime.now(APP_TZ).isoformat(timespec="seconds"),
+            duration_s=duration,
+            series_ok=len(outs),
+            series_failed=failed,
+            message=f"Prediksi {run_dt.isoformat()} siap: {len(outs)} seri dalam {duration} detik.",
+        )
+        log.info(_PRECOMPUTE_STATE["message"])
+    except Exception as exc:
+        _PRECOMPUTE_STATE.update(status="error", message=f"Pipeline harian gagal: {exc}")
+        log.exception("Pipeline harian gagal")
+    finally:
+        _precompute_lock.release()
+    return {
+        "status": _PRECOMPUTE_STATE["status"],
+        "run_date": run_dt.isoformat(),
+        "modeled_series": _PRECOMPUTE_STATE["series_ok"],
+        "skipped_series": _PRECOMPUTE_STATE["series_failed"],
+        "horizon_days": PRECOMPUTE_HORIZON,
+        "elapsed_seconds": _PRECOMPUTE_STATE["duration_s"],
+        "message": _PRECOMPUTE_STATE["message"],
+    }
+
+
+def _sync_bapanas() -> Dict[str, Any]:
+    result = sync_latest_bapanas(base_max_date=_get_base_max_date(), target_end_date=_today())
+    _refresh_if_bapanas_updated()
+    try:
+        result["actual_rows_saved"] = _persist_actual_prices()
     except Exception:
-        pass
+        log.exception("Gagal menyimpan harga aktual ke database")
+    return result
+
+
+def run_daily_pipeline(skip_fetch: bool = False) -> Dict[str, Any]:
+    """Full daily run: fetch Bapanas -> update actual_prices -> forecast H+1..H+7 -> save to DB."""
+    sync_result: Dict[str, Any] = {}
+    if not skip_fetch:
+        try:
+            sync_result = _sync_bapanas()
+        except Exception as exc:
+            log.exception("Sinkronisasi Bapanas gagal; prediksi dihitung dari data terakhir")
+            sync_result = {"status": "error", "message": str(exc)}
+    summary = _run_precompute()
+    summary["fetch"] = {
+        "status": sync_result.get("status", "skipped"),
+        "fetched_rows": sync_result.get("fetched_rows", 0),
+        "actual_rows_saved": sync_result.get("actual_rows_saved", 0),
+        "effective_max_date": sync_result.get("effective_max_date"),
+    }
+    return summary
+
+
+def _startup_job() -> None:
+    try:
+        _restore_live_cache_from_db()
+    except Exception:
+        log.exception("Gagal memulihkan cache harga dari database")
+    fetched = 0
+    try:
+        fetched = int(_sync_bapanas().get("fetched_rows", 0) or 0)
+    except Exception:
+        log.exception("Sinkronisasi awal gagal")
+    # Reuse today's stored run unless the sync just brought in new prices
+    if fetched == 0 and _load_snapshot_from_db() and _snapshot_date_ok(_PRECOMPUTED.get("date")):
+        _PRECOMPUTE_STATE.update(
+            status="ready",
+            finished_at=_PRECOMPUTED.get("generated_at"),
+            series_ok=len(_PRECOMPUTED.get("predict", {})),
+            message=f"Prediksi {_PRECOMPUTED['date']} dimuat dari database.",
+        )
+        log.info(_PRECOMPUTE_STATE["message"])
+        return
+    _run_precompute()
 
 
 @app.on_event("startup")
-def _startup_live_sync() -> None:
-    threading.Thread(target=_run_background_startup_sync, daemon=True).start()
+def _start_scheduler() -> None:
+    global _scheduler
+    init_db()
+    if ENABLE_SCHEDULER:
+        _scheduler = BackgroundScheduler(timezone=APP_TZ)
+        _scheduler.add_job(
+            run_daily_pipeline,
+            CronTrigger(hour=DAILY_CRON_HOUR, minute=DAILY_CRON_MINUTE, timezone=APP_TZ),
+            id="daily_bapanas_job",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=3600,
+        )
+        _scheduler.start()
+        log.info(
+            "Scheduler harian aktif pada pukul %02d:%02d %s (database: %s)",
+            DAILY_CRON_HOUR, DAILY_CRON_MINUTE, APP_TZ.key, database_kind(),
+        )
+    threading.Thread(target=_startup_job, daemon=True).start()
+
+
+@app.on_event("shutdown")
+def _stop_scheduler() -> None:
+    if _scheduler is not None and _scheduler.running:
+        _scheduler.shutdown(wait=False)
+
+
+def _next_run_iso() -> Optional[str]:
+    job = _scheduler.get_job("daily_bapanas_job") if _scheduler else None
+    return job.next_run_time.isoformat() if job and job.next_run_time else None
+
+
+def _verify_admin_key(x_api_key: Optional[str] = Header(default=None)) -> None:
+    if ADMIN_API_KEY and x_api_key != ADMIN_API_KEY:
+        raise HTTPException(status_code=401, detail="API Key tidak valid.")
+
+
+@app.get("/")
+def service_info() -> Dict[str, Any]:
+    with SessionLocal() as db:
+        actual_rows = db.scalar(select(func.count(ActualPrice.id))) or 0
+        latest_actual = db.scalar(select(func.max(ActualPrice.tanggal)))
+        latest_run = db.scalar(select(func.max(EwsSummary.run_date)))
+        status_counts = dict(
+            db.execute(
+                select(EwsSummary.status, func.count(EwsSummary.id)).group_by(EwsSummary.status)
+            ).all()
+        )
+    return {
+        "service": "Pantau Pangan API",
+        "database": database_kind(),
+        "actual_prices_rows": actual_rows,
+        "latest_actual_date": latest_actual.isoformat() if latest_actual else None,
+        "latest_ews_run_date": latest_run.isoformat() if latest_run else None,
+        "ews_counts": status_counts,
+        "scheduler_enabled": ENABLE_SCHEDULER,
+        "next_run": _next_run_iso(),
+    }
+
+
+@app.get("/api/precompute-status")
+def api_precompute_status() -> Dict[str, Any]:
+    """Status of the daily forecast run and when the next scheduled run is due."""
+    return {
+        **_PRECOMPUTE_STATE,
+        "snapshot_date": _PRECOMPUTED.get("date"),
+        "fresh": _precomputed_is_fresh(),
+        "next_run": _next_run_iso(),
+        "schedule": f"{DAILY_CRON_HOUR:02d}:{DAILY_CRON_MINUTE:02d} {APP_TZ.key}",
+        "database": database_kind(),
+    }
+
+
+class RunDailyRequest(BaseModel):
+    skip_fetch: bool = Field(default=False, description="True: hanya hitung ulang prediksi dari data yang ada")
+
+
+@app.post("/api/jobs/run-daily", dependencies=[Depends(_verify_admin_key)])
+def trigger_daily_job(body: RunDailyRequest = RunDailyRequest()) -> Dict[str, Any]:
+    """Run the daily job by hand (or from Railway Cron / GitHub Actions)."""
+    return run_daily_pipeline(skip_fetch=body.skip_fetch)
+
+
+@app.get("/api/ews")
+def list_ews_summary(
+    status: Optional[str] = Query(default=None, description="NORMAL, WASPADA, atau SIAGA LONJAKAN"),
+    provinsi: Optional[str] = Query(default=None),
+    level_harga: Optional[str] = Query(default=None),
+    komoditas: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=1200),
+) -> Dict[str, Any]:
+    """Latest early-warning status per series, highest predicted rise first."""
+    stmt = select(EwsSummary)
+    if status:
+        stmt = stmt.where(func.upper(EwsSummary.status) == status.strip().upper())
+    if provinsi:
+        stmt = stmt.where(func.lower(EwsSummary.provinsi) == provinsi.strip().lower())
+    if level_harga:
+        stmt = stmt.where(func.lower(EwsSummary.level_harga) == level_harga.strip().lower())
+    if komoditas:
+        stmt = stmt.where(func.lower(EwsSummary.komoditas).contains(komoditas.strip().lower()))
+    with SessionLocal() as db:
+        rows = db.scalars(stmt.order_by(EwsSummary.diff_pct.desc()).limit(limit)).all()
+    return {
+        "count": len(rows),
+        "items": [
+            {
+                "provinsi": r.provinsi,
+                "level_harga": r.level_harga,
+                "komoditas_id": r.komoditas_id,
+                "komoditas": r.komoditas,
+                "satuan": r.satuan,
+                "model_used": r.model_used,
+                "run_date": r.run_date.isoformat(),
+                "last_actual_date": r.last_actual_date.isoformat(),
+                "last_actual_price": r.last_actual_price,
+                "baseline_30d": r.baseline_30d,
+                "max_pred_price": r.max_pred_price,
+                "peak_date": r.peak_date.isoformat(),
+                "diff_rp": r.diff_rp,
+                "diff_pct": r.diff_pct,
+                "status": r.status,
+                "rekomendasi": json.loads(r.rekomendasi_json),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.get("/api/forecast")
+def get_series_forecast(
+    provinsi: str = Query(...),
+    level_harga: str = Query(...),
+    komoditas: str = Query(...),
+    history_days: int = Query(default=30, ge=7, le=65),
+) -> Dict[str, Any]:
+    """Actual history + stored daily forecast + EWS status for one series (for charts)."""
+    matches = [
+        x
+        for x in _load_catalog().get("valid_series", [])
+        if x["provinsi"].lower() == provinsi.strip().lower()
+        and x["level_harga"].lower() == level_harga.strip().lower()
+        and x["komoditas"].lower() == komoditas.strip().lower()
+    ]
+    if not matches:
+        raise HTTPException(status_code=404, detail="Kombinasi seri tidak ditemukan pada katalog aktif.")
+    meta = matches[0]
+    prov_std, kid = meta["provinsi"], int(meta["komoditas_id"])
+
+    df_hist = _load_history_table()
+    hist = (
+        df_hist[
+            (df_hist[COL_PROVINSI].astype(str) == prov_std)
+            & (df_hist[COL_KOMODITAS_ID].astype(int) == kid)
+        ]
+        .dropna(subset=[COL_HARGA])
+        .sort_values(COL_DATE)
+        .tail(history_days)
+    )
+
+    with SessionLocal() as db:
+        ews = db.scalar(
+            select(EwsSummary).where(EwsSummary.provinsi == prov_std, EwsSummary.komoditas_id == kid)
+        )
+        fc_rows = (
+            db.scalars(
+                select(ForecastDaily)
+                .where(
+                    ForecastDaily.provinsi == prov_std,
+                    ForecastDaily.komoditas_id == kid,
+                    ForecastDaily.run_date == ews.run_date,
+                )
+                .order_by(ForecastDaily.horizon_hari.asc())
+            ).all()
+            if ews
+            else []
+        )
+
+    return {
+        "series": meta,
+        "ews": (
+            {
+                "run_date": ews.run_date.isoformat(),
+                "last_actual_date": ews.last_actual_date.isoformat(),
+                "last_actual_price": ews.last_actual_price,
+                "baseline_30d": ews.baseline_30d,
+                "max_pred_price": ews.max_pred_price,
+                "peak_date": ews.peak_date.isoformat(),
+                "diff_rp": ews.diff_rp,
+                "diff_pct": ews.diff_pct,
+                "status": ews.status,
+                "model_used": ews.model_used,
+                "rekomendasi": json.loads(ews.rekomendasi_json),
+            }
+            if ews
+            else None
+        ),
+        "actual_history": [
+            {"tanggal": pd.Timestamp(t).strftime("%Y-%m-%d"), "harga": round(float(h), 2)}
+            for t, h in zip(hist[COL_DATE], hist[COL_HARGA])
+        ],
+        "forecast_daily": [
+            {
+                "tanggal": r.target_date.isoformat(),
+                "horizon_hari": r.horizon_hari,
+                "prediksi_harga": r.prediksi_harga,
+                "perubahan_vs_baseline_rp": r.perubahan_vs_baseline_rp,
+                "perubahan_vs_baseline_pct": r.perubahan_vs_baseline_pct,
+            }
+            for r in fc_rows
+        ],
+    }
 
 
 @app.get("/api/sync-status")
@@ -183,16 +813,21 @@ def api_sync_status() -> Dict[str, Any]:
     st = get_live_sync_status()
     df = _load_full_cleaned_df()
     st["effective_max_date"] = str(df["tanggal_str"].max()) if not df.empty else st.get("effective_max_date")
+    st["precompute"] = api_precompute_status()
     return st
 
 
 @app.post("/api/sync-latest")
 def api_sync_latest() -> Dict[str, Any]:
     """Trigger on-demand live sync from Bapanas Panel Harga API up to today."""
-    base_max = _get_base_max_date()
-    result = sync_latest_bapanas(base_max_date=base_max)
+    result = _sync_bapanas()
     _clear_all_caches()
     _refresh_if_bapanas_updated()
+    if int(result.get("fetched_rows", 0) or 0) > 0:
+        # New or revised prices: rebuild today's forecasts in the background
+        threading.Thread(target=_run_precompute, daemon=True).start()
+    elif _snapshot_date_ok(_PRECOMPUTED.get("date")):
+        _PRECOMPUTED["data_sig"] = _data_signature()
     return result
 
 
@@ -343,6 +978,11 @@ def health_check() -> Dict[str, Any]:
         "train_period": f"{reg.get('train_start')} s/d {reg.get('train_end')}",
         "test_period": f"{reg.get('test_start')} s/d {reg.get('test_end')}",
         "levels": list(reg.get("levels", {}).keys()),
+        "precompute": {
+            "status": _PRECOMPUTE_STATE["status"],
+            "snapshot_date": _PRECOMPUTED.get("date"),
+            "next_run": _next_run_iso(),
+        },
     }
 
 
@@ -384,8 +1024,8 @@ def _run_today_anchored_forecast(
     horizon_days: int,
     model_choice: str,
 ) -> Dict[str, Any]:
-    """Run recursive forecast anchored to max `horizon_days` (1-7) after today."""
-    today = date.today()
+    """Run recursive forecast anchored to max `horizon_days` (1-7) after today (WIB)."""
+    today = _today()
     probe_res = predict_price(
         provinsi=provinsi,
         level_harga=level_harga,
@@ -440,60 +1080,29 @@ def _run_today_anchored_forecast(
     }
 
 
-@lru_cache(maxsize=64)
-def _compute_ews_map_cached(
-    level: str, commodity: str, horizon_days: int, model_choice: str, today_iso: str
+def _ews_item(provinsi: str, out: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "provinsi": provinsi,
+        "last_actual_date": out["raw"]["last_actual_date"],
+        "last_actual_price": out["raw"]["last_actual_price"],
+        "baseline_30d": out["baseline_30d"],
+        "avg_pred_price": out["avg_pred_price"],
+        "max_pred_price": out["max_pred_price"],
+        "peak_date": out["peak_date"],
+        "diff_rp": out["diff_rp"],
+        "diff_pct": out["diff_pct"],
+        "status": out["status"],
+        "model_used": out["raw"]["model_used"],
+    }
+
+
+def _summarize_ews(
+    level: str, commodity: str, horizon_days: int, today_iso: str, items: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
-    """Compute 7-day forecast & EWS status for all valid provinces of (level, commodity)."""
-    catalog = _load_catalog()
-    provinces = sorted(
-        {
-            item["provinsi"]
-            for item in catalog.get("valid_series", [])
-            if item["level_harga"] == level and item["komoditas"] == commodity
-        }
-    )
-
-    items: List[Dict[str, Any]] = []
-    siaga_count = 0
-    waspada_count = 0
-    normal_count = 0
-
-    for prov in provinces:
-        try:
-            out = _run_today_anchored_forecast(
-                provinsi=prov,
-                level_harga=level,
-                komoditas=commodity,
-                horizon_days=horizon_days,
-                model_choice=model_choice,
-            )
-        except Exception:
-            continue
-
-        st = out["status"]
-        if st == "SIAGA LONJAKAN":
-            siaga_count += 1
-        elif st == "WASPADA":
-            waspada_count += 1
-        else:
-            normal_count += 1
-
-        items.append(
-            {
-                "provinsi": prov,
-                "last_actual_date": out["raw"]["last_actual_date"],
-                "last_actual_price": out["raw"]["last_actual_price"],
-                "baseline_30d": out["baseline_30d"],
-                "avg_pred_price": out["avg_pred_price"],
-                "max_pred_price": out["max_pred_price"],
-                "peak_date": out["peak_date"],
-                "diff_rp": out["diff_rp"],
-                "diff_pct": out["diff_pct"],
-                "status": st,
-                "model_used": out["raw"]["model_used"],
-            }
-        )
+    statuses = [it["status"] for it in items]
+    siaga_count = statuses.count("SIAGA LONJAKAN")
+    waspada_count = statuses.count("WASPADA")
+    normal_count = len(items) - siaga_count - waspada_count
 
     avg_pred_nat = (
         round(float(np.mean([it["max_pred_price"] for it in items])), 2) if items else None
@@ -522,37 +1131,7 @@ def _compute_ews_map_cached(
     }
 
 
-@app.get("/api/ews-map")
-def get_ews_map(
-    level: str = Query(..., min_length=1),
-    commodity: str = Query(..., min_length=1),
-    horizon_days: int = Query(default=7, ge=1, le=7),
-    model_choice: Literal["best", "LightGBM", "XGBoost"] = "best",
-) -> Dict[str, Any]:
-    """Return 7-day forecast & EWS status across all valid provinces for Map, KPI, and Table."""
-    _refresh_if_bapanas_updated()
-    return _compute_ews_map_cached(
-        level, commodity, horizon_days, model_choice, date.today().isoformat()
-    )
-
-
-@app.post("/api/predict")
-def run_prediction(req: PredictRequest) -> Dict[str, Any]:
-    """Run recursive multi-step price forecast (max 7 days after today) + Early Warning System."""
-    _refresh_if_bapanas_updated()
-    try:
-        out = _run_today_anchored_forecast(
-            provinsi=req.provinsi,
-            level_harga=req.level_harga,
-            komoditas=req.komoditas,
-            horizon_days=req.horizon_days,
-            model_choice=req.model_choice,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Gagal menjalankan model: {exc}") from exc
-
+def _build_predict_payload(out: Dict[str, Any]) -> Dict[str, Any]:
     res = out["raw"]
     fcast_df = out["fcast_df"]
 
@@ -576,14 +1155,14 @@ def run_prediction(req: PredictRequest) -> Dict[str, Any]:
         for _, row in sub.iterrows()
     ]
 
-    forecast_records = fcast_df.to_dict(orient="records")
+    forecast_records = json.loads(fcast_df.to_json(orient="records", date_format="iso"))
     reg = _load_registry()
     lvl_meta = reg.get("levels", {}).get(res["level_harga"], {})
 
     return {
         "provinsi": res["provinsi"],
         "level_harga": res["level_harga"],
-        "komoditas_id": res["komoditas_id"],
+        "komoditas_id": int(res["komoditas_id"]),
         "komoditas": res["komoditas"],
         "satuan": res["satuan"],
         "model_used": res["model_used"],
@@ -607,6 +1186,109 @@ def run_prediction(req: PredictRequest) -> Dict[str, Any]:
         "history": history,
         "forecast": forecast_records,
     }
+
+
+def _trim_predict_payload(payload: Dict[str, Any], horizon_days: int) -> Dict[str, Any]:
+    """Cut a 7-day snapshot down to a shorter horizon without re-running the model."""
+    if horizon_days >= payload["horizon_days"]:
+        return payload
+    forecast = payload["forecast"][:horizon_days]
+    prices = [float(r["prediksi_harga"]) for r in forecast]
+    peak_i = int(np.argmax(prices))
+    baseline = float(payload["baseline_30d"])
+    diff_rp = prices[peak_i] - baseline
+    diff_pct = (diff_rp / baseline) * 100.0 if baseline > 0 else 0.0
+    status, rekomendasi = _classify_ews(diff_pct)
+    return {
+        **payload,
+        "horizon_days": len(forecast),
+        "forecast": forecast,
+        "avg_pred_price": round(float(np.mean(prices)), 2),
+        "max_pred_price": round(prices[peak_i], 2),
+        "peak_date": str(forecast[peak_i]["tanggal"]),
+        "diff_rp": round(diff_rp, 2),
+        "diff_pct": round(diff_pct, 2),
+        "status": status,
+        "rekomendasi": rekomendasi,
+    }
+
+
+@lru_cache(maxsize=64)
+def _compute_ews_map_cached(
+    level: str, commodity: str, horizon_days: int, model_choice: str, today_iso: str
+) -> Dict[str, Any]:
+    """Live fallback: forecast & EWS status for all valid provinces of (level, commodity)."""
+    catalog = _load_catalog()
+    provinces = sorted(
+        {
+            item["provinsi"]
+            for item in catalog.get("valid_series", [])
+            if item["level_harga"] == level and item["komoditas"] == commodity
+        }
+    )
+
+    items: List[Dict[str, Any]] = []
+    for prov in provinces:
+        try:
+            out = _run_today_anchored_forecast(
+                provinsi=prov,
+                level_harga=level,
+                komoditas=commodity,
+                horizon_days=horizon_days,
+                model_choice=model_choice,
+            )
+        except Exception:
+            continue
+        items.append(_ews_item(prov, out))
+
+    return _summarize_ews(level, commodity, horizon_days, today_iso, items)
+
+
+@app.get("/api/ews-map")
+def get_ews_map(
+    level: str = Query(..., min_length=1),
+    commodity: str = Query(..., min_length=1),
+    horizon_days: int = Query(default=7, ge=1, le=7),
+    model_choice: Literal["best", "LightGBM", "XGBoost"] = "best",
+) -> Dict[str, Any]:
+    """Return 7-day forecast & EWS status across all valid provinces for Map, KPI, and Table."""
+    _refresh_if_bapanas_updated()
+    if horizon_days == PRECOMPUTE_HORIZON and model_choice == "best" and _precomputed_is_fresh():
+        cached = _PRECOMPUTED["ews"].get(_ews_key(level, commodity))
+        if cached is not None:
+            return {**cached, "source": "precomputed", "generated_at": _PRECOMPUTED["generated_at"]}
+    result = _compute_ews_map_cached(
+        level, commodity, horizon_days, model_choice, _today().isoformat()
+    )
+    return {**result, "source": "live"}
+
+
+@app.post("/api/predict")
+def run_prediction(req: PredictRequest) -> Dict[str, Any]:
+    """Recursive multi-step price forecast (max 7 days after today) + Early Warning System."""
+    _refresh_if_bapanas_updated()
+    if req.model_choice == "best" and _precomputed_is_fresh():
+        cached = _PRECOMPUTED["predict"].get(
+            _predict_key(req.provinsi, req.level_harga, req.komoditas)
+        )
+        if cached is not None:
+            payload = _trim_predict_payload(cached, req.horizon_days)
+            return {**payload, "source": "precomputed", "generated_at": _PRECOMPUTED["generated_at"]}
+
+    try:
+        out = _run_today_anchored_forecast(
+            provinsi=req.provinsi,
+            level_harga=req.level_harga,
+            komoditas=req.komoditas,
+            horizon_days=req.horizon_days,
+            model_choice=req.model_choice,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Gagal menjalankan model: {exc}") from exc
+
+    return {**_build_predict_payload(out), "source": "live"}
 
 
 if __name__ == "__main__":

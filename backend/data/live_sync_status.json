@@ -1,17 +1,16 @@
 {
   "status": "synced",
-  "synced_at": "2026-12-14T10:01:16",
+  "synced_at": "2026-12-14T17:28:44",
   "base_max_date": "2026-12-11",
   "live_max_date": "2026-12-14",
   "effective_max_date": "2026-12-14",
-  "new_rows_added": 1229,
-  "fetched_rows": 2711,
-  "total_live_rows": 2933,
+  "new_rows_added": 0,
+  "fetched_rows": 1527,
+  "total_live_rows": 3309,
   "days_checked": [
-    "2026-12-12",
     "2026-12-13",
     "2026-12-14"
   ],
-  "failed_requests": 15,
-  "message": "Sinkronisasi selesai: 2711 baris harga diambil dari API Bapanas (data aktual terbaru: 2026-12-14)."
+  "failed_requests": 21,
+  "message": "Sinkronisasi selesai: 1527 baris harga diambil dari API Bapanas (data aktual terbaru: 2026-12-14)."
 }
