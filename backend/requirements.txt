@@ -1,0 +1,16 @@
+# API
+fastapi==0.167.0
+uvicorn==0.56.0
+pydantic==2.14.4
+requests==2.34.2
+
+# Data
+pandas==3.0.3
+numpy==2.4.6
+pyarrow==26.0.1
+
+# Models (pinned to the versions the .joblib files were saved with)
+scikit-learn==1.10.0
+lightgbm==4.7.0
+xgboost==3.4.1
+joblib==1.5.3
